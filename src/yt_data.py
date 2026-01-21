@@ -1,7 +1,7 @@
 # %%
 from googleapiclient.discovery import build
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 import polars as pl
 import os
 from dotenv import load_dotenv
@@ -17,11 +17,9 @@ data_path = base_dir / "data"
 
 # set some configs
 min_views = 1500 # for get video from channels that are starting too
-max_resu_per_channel = 30
+max_resu_per_channel = 30 # limit API usage per channel
 max_days_old = 365 # for filter out old videos 
 max_comments_per_vid = 10
-api_name = "youtube"
-api_version = "v3"
 
 # %%
 # function for read the list of yt channels    
@@ -29,7 +27,7 @@ def load_channels_list(channels_path):
     with open(channels_path, "r") as f:
         return [line.strip() for line in f if line.strip()]
 
-# function for select videos  
+# fetch recent videos from a channel  
 def get_channel_video_id(youtube, channel_id, max_results):
     response = youtube.search().list(
         part="id",
@@ -41,7 +39,7 @@ def get_channel_video_id(youtube, channel_id, max_results):
 
     return [item["id"]["videoId"] for item in response["items"]]
 
-# function for get video details and statistics
+# fetch video details and statistics
 def get_video_details(youtube, video_ids):
     response = youtube.videos().list(
         part="snippet, statistics",
@@ -62,7 +60,7 @@ def get_video_details(youtube, video_ids):
 
     return videos
 
-# function for get relevant video comments
+# fetch relevant video comments
 def get_video_comments(youtube, video_id, max_comments):
     response = youtube.commentThreads().list(
         part="snippet",
@@ -86,51 +84,86 @@ def get_video_comments(youtube, video_id, max_comments):
 # %%
 # run requests
 if __name__ == '__main__':
+    # define current reference time
+    now = datetime.now(timezone.utc)
+    cutoff_date = now - timedelta(days=max_days_old) # cutoff to filter old videos
+
+    # videos data path
+    videos_file = data_path / "videos_data.parquet"
+    comments_file = data_path / "comments_data.parquet"
+    
+    # load existing data and remove old videods (>365 days)
+    if videos_file.exists():
+        old_videos_df = pl.read_parquet(videos_file).filter(
+            pl.col("publishedAt")
+            .str.to_datetime("%Y-%m-%dT%H:%M:%SZ", time_zone="UTC") >= cutoff_date
+        )
+        
+        old_video_ids = set(old_videos_df["video_id"].to_list())
+    else:
+        old_videos_df = None
+        old_video_ids = set()
+
+    # Keep only comments linked to valid videos
+    if comments_file.exists():
+        old_comments_df = pl.read_parquet(comments_file).filter(
+            pl.col("video_id").is_in(old_video_ids)
+        )
+        
+    else:
+        old_comments_df = None
+
     # open and read the list with the reference channels
     channels_list = load_channels_list(base_dir / "channels_list.txt")
 
-    # send a request via google api python client
-    youtube = build(api_name, api_version, developerKey=api_key)
-    
-    # define today datetime for the filter
-    now = datetime.now(timezone.utc)
+    # initialize yt api client
+    youtube = build("youtube", "v3", developerKey=api_key)
 
-    videos_data = []
-    comments_data = []
+    new_videos_df = []
+    new_comments_df = []
     
+    # iterate through channels and fetch only new videos
     for channel_id in channels_list:
-        video_ids = get_channel_video_id(
-            youtube,
-            channel_id,
-            max_resu_per_channel
-        )
+        video_ids = get_channel_video_id(youtube, channel_id, max_resu_per_channel)
 
-        videos = get_video_details(youtube, video_ids)
+        # skip videos already stored
+        videos_to_process = [v for v in video_ids if v not in old_video_ids]
+        
+        if not videos_to_process:
+            continue
+
+        videos = get_video_details(youtube, videos_to_process)
 
         for v in videos:
-            published_date = datetime.fromisoformat(
-                v["publishedAt"].replace("Z", "+00:00")
-            )
-            # get videos age
-            days_old = (now - published_date).days
+            published_date = datetime.fromisoformat(v["publishedAt"].replace("Z", "+00:00")) 
+            days_old = (now - published_date).days # get video age
 
-            # filter videos
+            # apply filters by views and age
             if v["viewCount"] >= min_views and days_old <= max_days_old:
                 v["channel_id"] = channel_id
-                videos_data.append(v)
+                new_videos_df.append(v)
 
-                comments_data.extend(
-                    get_video_comments(
-                        youtube,
-                        v["video_id"],
-                        max_comments_per_vid
-                    )
-                )
+                # fetch comments
+                comments = get_video_comments(youtube, v["video_id"], max_comments_per_vid)
+                new_comments_df.extend(comments)
+                
 
-    # pollars dataframe
-    videos_df = pl.DataFrame(videos_data)
-    comments_df = pl.DataFrame(comments_data)
+    # merge old (filtered) data with newly collected data
+    if new_videos_df:
+        videos_df = pl.concat([old_videos_df, pl.DataFrame(new_videos_df)])
+    else:
+        videos_df = old_videos_df
 
-    # save data into parquet files
-    videos_df.write_parquet(data_path / "videos_data.parquet")
-    comments_df.write_parquet(data_path / "comments_data.parquet")
+    if new_comments_df:
+        comments_df = pl.concat([old_comments_df, pl.DataFrame(new_comments_df)])
+    else:
+        comments_df = old_comments_df
+
+    # persist updated datasets with deduplication
+    if videos_df.height:
+        (videos_df.unique(subset=["video_id"], keep="last").write_parquet(videos_file))
+
+    if comments_df.height:
+        (comments_df.unique(subset=["video_id", "comment"]).write_parquet(comments_file))
+    
+    print("Youtube data update completed!")
