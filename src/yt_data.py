@@ -17,7 +17,7 @@ data_path = base_dir / "data"
 
 # set some configs
 min_views = 1500 # for get video from channels that are starting too
-max_resu_per_channel = 30 # limit API usage per channel
+max_resu_per_channel = 10 # limit API usage per channel
 max_days_old = 365 # for filter out old videos 
 max_comments_per_vid = 10
 
@@ -34,7 +34,8 @@ def get_channel_video_id(youtube, channel_id, max_results):
         channelId=channel_id,
         maxResults=max_results,
         order="date",
-        type="video"
+        type="video",
+        videoDuration="medium"
     ).execute()
 
     return [item["id"]["videoId"] for item in response["items"]]
@@ -149,15 +150,26 @@ if __name__ == '__main__':
                 
 
     # merge old (filtered) data with newly collected data
+    video_dfs = []
+
+    if old_videos_df is not None:
+        video_dfs.append(old_videos_df)
+
     if new_videos_df:
-        videos_df = pl.concat([old_videos_df, pl.DataFrame(new_videos_df)])
-    else:
-        videos_df = old_videos_df
+        video_dfs.append(pl.DataFrame(new_videos_df))
+
+    videos_df = pl.concat(video_dfs) if video_dfs else None
+
+    # same strategy for comments
+    comment_dfs = []
+
+    if old_comments_df is not None:
+        comment_dfs.append(old_comments_df)
 
     if new_comments_df:
-        comments_df = pl.concat([old_comments_df, pl.DataFrame(new_comments_df)])
-    else:
-        comments_df = old_comments_df
+        comment_dfs.append(pl.DataFrame(new_comments_df))
+
+    comments_df = pl.concat(comment_dfs) if comment_dfs else None
 
     # persist updated datasets with deduplication
     if videos_df.height:
@@ -166,4 +178,5 @@ if __name__ == '__main__':
     if comments_df.height:
         (comments_df.unique(subset=["video_id", "comment"]).write_parquet(comments_file))
     
-    print("Youtube data update completed!")
+    print("Youtube data download completed!")
+    print(f"{len(videos_df)} videos downloaded.")
